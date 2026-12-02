@@ -1,7 +1,6 @@
 #![allow(dead_code)]
 use std::io;
 use std::io::Write;
-use std::slice;
 use std::str;
 
 use crate::other;
@@ -39,19 +38,17 @@ pub const PAX_GNUSPARSEREALSIZE: &str = "GNU.sparse.realsize";
 ///
 /// This iterator yields structures which can themselves be parsed into
 /// key/value pairs.
+///
+/// Records are framed by their leading decimal length, so a value may hold
+/// any byte, a newline included. A malformed body yields one error and ends.
 pub struct PaxExtensions<'entry> {
-    data: slice::Split<'entry, u8, fn(&u8) -> bool>,
+    data: &'entry [u8],
 }
 
 impl<'entry> PaxExtensions<'entry> {
     /// Create new pax extensions iterator from the given entry data.
     pub fn new(a: &'entry [u8]) -> Self {
-        fn is_newline(a: &u8) -> bool {
-            *a == b'\n'
-        }
-        PaxExtensions {
-            data: a.split(is_newline),
-        }
+        PaxExtensions { data: a }
     }
 }
 
@@ -61,63 +58,66 @@ pub struct PaxExtension<'entry> {
     value: &'entry [u8],
 }
 
+/// Returns the value of the last record for `key`, parsed as a `u64`.
+///
+/// Per POSIX, a later record overrides an earlier one with the same keyword;
+/// GNU tar, libarchive and Go all agree. Taking the first match instead lets
+/// a duplicated `size` record make this crate frame the archive differently.
 pub fn pax_extensions_value(a: &[u8], key: &str) -> Option<u64> {
+    let mut result = None;
     for extension in PaxExtensions::new(a) {
         let current_extension = match extension {
             Ok(ext) => ext,
-            Err(_) => return None,
+            // Stop at a malformed record, keeping any value already found.
+            Err(_) => break,
         };
         if current_extension.key() != Ok(key) {
             continue;
         }
 
-        let value = match current_extension.value() {
-            Ok(value) => value,
-            Err(_) => return None,
-        };
-        let result = match value.parse::<u64>() {
-            Ok(result) => result,
-            Err(_) => return None,
-        };
-        return Some(result);
+        // Like GNU tar, ignore a value that doesn't parse instead of
+        // discarding one found earlier.
+        if let Ok(Ok(value)) = current_extension.value().map(str::parse::<u64>) {
+            result = Some(value);
+        }
     }
-    None
+    result
 }
 
 impl<'entry> Iterator for PaxExtensions<'entry> {
     type Item = io::Result<PaxExtension<'entry>>;
 
     fn next(&mut self) -> Option<io::Result<PaxExtension<'entry>>> {
-        let line = match self.data.next() {
-            Some([]) => return None,
-            Some(line) => line,
-            None => return None,
-        };
+        if self.data.is_empty() {
+            return None;
+        }
 
-        Some(
-            line.iter()
-                .position(|b| *b == b' ')
-                .and_then(|i| {
-                    str::from_utf8(&line[..i])
-                        .ok()
-                        .and_then(|len| len.parse::<usize>().ok().map(|j| (i + 1, j)))
-                })
-                .and_then(|(kvstart, reported_len)| {
-                    if line.len() + 1 == reported_len {
-                        line[kvstart..]
-                            .iter()
-                            .position(|b| *b == b'=')
-                            .map(|equals| (kvstart, equals))
-                    } else {
-                        None
-                    }
-                })
-                .map(|(kvstart, equals)| PaxExtension {
-                    key: &line[kvstart..kvstart + equals],
-                    value: &line[kvstart + equals + 1..],
-                })
-                .ok_or_else(|| other("malformed pax extension")),
-        )
+        let rest = self.data;
+        let record = rest.iter().position(|b| *b == b' ').and_then(|space| {
+            let digits = &rest[..space];
+            // `parse` would accept a leading '+', which GNU tar rejects.
+            if !digits.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let len = str::from_utf8(digits).ok()?.parse::<usize>().ok()?;
+            if len <= space + 1 || len > rest.len() || rest[len - 1] != b'\n' {
+                return None;
+            }
+            let keyvalue = &rest[space + 1..len - 1];
+            let equals = keyvalue.iter().position(|b| *b == b'=')?;
+            Some((len, &keyvalue[..equals], &keyvalue[equals + 1..]))
+        });
+
+        match record {
+            Some((len, key, value)) => {
+                self.data = &rest[len..];
+                Some(Ok(PaxExtension { key, value }))
+            }
+            None => {
+                self.data = &[];
+                Some(Err(other("malformed pax extension")))
+            }
+        }
     }
 }
 
@@ -164,6 +164,19 @@ impl<T: Write> crate::Builder<T> {
         // For each key in headers, convert into a sized space and add it to data.
         // This will then be written in the file
         for (key, value) in headers {
+            if key.is_empty() {
+                return Err(other("pax extension keys cannot be empty"));
+            }
+            if key.contains('=') {
+                return Err(other("pax extension keys cannot contain '='"));
+            }
+            if key.contains('\n') {
+                return Err(other("pax extension keys cannot contain newlines"));
+            }
+            if key.contains('\0') {
+                return Err(other("pax extension keys cannot contain NUL"));
+            }
+
             let mut len_len = 1;
             let mut max_len = 10;
             let rest_len = 3 + key.len() + value.len();
@@ -191,5 +204,32 @@ impl<T: Write> crate::Builder<T> {
         header.set_entry_type(crate::EntryType::XHeader);
         header.set_cksum();
         self.append(&header, data_as_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pax_extensions_value() {
+        let cases: &[(&[u8], Option<u64>)] = &[
+            (b"", None),
+            (b"10 size=8\n", Some(8)),
+            (b"10 size=8\n13 size=2048\n", Some(2048)),
+            (b"13 size=2048\n12 size=abc\n", Some(2048)),
+            (b"12 size=abc\n10 size=8\n", Some(8)),
+            (b"10 size=8\n9 bogus\n13 size=2048\n", Some(8)),
+            (b"9 bogus\n10 size=8\n", None),
+            (b"9 uid=10\n", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                pax_extensions_value(input, PAX_SIZE),
+                *expected,
+                "{:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
     }
 }
