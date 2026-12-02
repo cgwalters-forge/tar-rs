@@ -750,22 +750,21 @@ fn append_special(
     use ::std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let file_type = stat.file_type();
-    let entry_type;
-    if file_type.is_socket() {
+    let entry_type = if file_type.is_socket() {
         // sockets can't be archived
         return Err(other(&format!(
             "{}: socket can not be archived",
             path.display()
         )));
     } else if file_type.is_fifo() {
-        entry_type = EntryType::Fifo;
+        EntryType::Fifo
     } else if file_type.is_char_device() {
-        entry_type = EntryType::Char;
+        EntryType::Char
     } else if file_type.is_block_device() {
-        entry_type = EntryType::Block;
+        EntryType::Block
     } else {
         return Err(other(&format!("{} has unknown file type", path.display())));
-    }
+    };
 
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(stat, mode);
@@ -1102,6 +1101,8 @@ fn find_sparse_entries_seek_with(
 ) -> io::Result<Option<SparseEntries>> {
     use std::os::unix::io::AsRawFd as _;
 
+    // libc defines `c_int` itself on 1.63; newer libc re-exports `core::ffi`'s.
+    #[allow(clippy::incompatible_msrv)]
     fn lseek(file: &fs::File, offset: i64, whence: libc::c_int) -> Result<i64, i32> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let lseek = libc::lseek64;
