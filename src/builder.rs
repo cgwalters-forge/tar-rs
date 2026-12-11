@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::io::prelude::*;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::str;
 
 use crate::header::BLOCK_SIZE;
@@ -268,9 +268,9 @@ impl<W: Write> Builder<W> {
     ///
     /// This function is similar to [`Self::append_data`] which supports long filenames,
     /// but also supports long link targets using GNU extensions if necessary.
-    /// You must set the entry type to either [`EntryType::Link`] or [`EntryType::Symlink`].
-    /// The `set_cksum` method will be invoked after setting the path. No other metadata in the
-    /// header will be modified.
+    /// If the entry type is not already set to [`EntryType::Link`] or [`EntryType::Symlink`],
+    /// it will default to [`EntryType::Symlink`]. The header size will automatically be set to 0.
+    /// The `set_cksum` method will be invoked after setting the path.
     ///
     /// If you are intending to use GNU extensions, you must use this method over calling
     /// [`Header::set_link_name`] because that function will fail on long links.
@@ -291,8 +291,6 @@ impl<W: Write> Builder<W> {
     /// let mut ar = Builder::new(Vec::new());
     /// let mut header = Header::new_gnu();
     /// header.set_username("foo");
-    /// header.set_entry_type(EntryType::Symlink);
-    /// header.set_size(0);
     /// ar.append_link(&mut header, "really/long/path/to/foo", "other/really/long/target").unwrap();
     /// let data = ar.into_inner().unwrap();
     /// ```
@@ -309,6 +307,10 @@ impl<W: Write> Builder<W> {
         let allow_abolute = self.options.preserve_absolute;
         prepare_header_path(self.get_mut(), header, path, allow_abolute)?;
         prepare_header_link(self.get_mut(), header, target)?;
+        if !header.entry_type().is_hard_link() && !header.entry_type().is_symlink() {
+            header.set_entry_type(EntryType::Symlink);
+        }
+        header.set_size(0);
         header.set_cksum();
         self.append(header, std::io::empty())
     }
@@ -748,22 +750,21 @@ fn append_special(
     use ::std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let file_type = stat.file_type();
-    let entry_type;
-    if file_type.is_socket() {
+    let entry_type = if file_type.is_socket() {
         // sockets can't be archived
         return Err(other(&format!(
             "{}: socket can not be archived",
             path.display()
         )));
     } else if file_type.is_fifo() {
-        entry_type = EntryType::Fifo;
+        EntryType::Fifo
     } else if file_type.is_char_device() {
-        entry_type = EntryType::Char;
+        EntryType::Char
     } else if file_type.is_block_device() {
-        entry_type = EntryType::Block;
+        EntryType::Block
     } else {
         return Err(other(&format!("{} has unknown file type", path.display())));
-    }
+    };
 
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(stat, mode);
@@ -871,6 +872,11 @@ fn prepare_header_path(
         // long, verify it first before using the extension.
         if data.len() < max {
             return Err(e);
+        }
+        // The header only validates the truncated prefix, so a `..` past the
+        // 100-byte mark would otherwise land unchecked in the long name.
+        if path.components().any(|c| c == Component::ParentDir) {
+            return Err(other("paths in archives must not have `..`"));
         }
         // Truncate the path to store in the header we're about to emit to
         // ensure we've got something at least mentioned. Note that we use
@@ -1095,6 +1101,8 @@ fn find_sparse_entries_seek_with(
 ) -> io::Result<Option<SparseEntries>> {
     use std::os::unix::io::AsRawFd as _;
 
+    // libc defines `c_int` itself on 1.63; newer libc re-exports `core::ffi`'s.
+    #[allow(clippy::incompatible_msrv)]
     fn lseek(file: &fs::File, offset: i64, whence: libc::c_int) -> Result<i64, i32> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let lseek = libc::lseek64;

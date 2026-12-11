@@ -318,7 +318,8 @@ impl<'a> EntryFields<'a> {
                 if let Some(ref pax) = self.pax_extensions {
                     let pax = PaxExtensions::new(pax)
                         .filter_map(|f| f.ok())
-                        .find(|f| f.key_bytes() == b"path")
+                        .filter(|f| f.key_bytes() == b"path")
+                        .last()
                         .map(|f| f.value_bytes());
                     if let Some(field) = pax {
                         return Cow::Borrowed(field);
@@ -354,7 +355,8 @@ impl<'a> EntryFields<'a> {
                 if let Some(ref pax) = self.pax_extensions {
                     let pax = PaxExtensions::new(pax)
                         .filter_map(|f| f.ok())
-                        .find(|f| f.key_bytes() == b"linkpath")
+                        .filter(|f| f.key_bytes() == b"linkpath")
+                        .last()
                         .map(|f| f.value_bytes());
                     if let Some(field) = pax {
                         return Some(Cow::Borrowed(field));
@@ -380,6 +382,10 @@ impl<'a> EntryFields<'a> {
     }
 
     fn unpack_in(&mut self, dst: &Path) -> io::Result<bool> {
+        if self.header.entry_type().is_gnu_label() {
+            return Ok(false);
+        }
+
         // Notes regarding bsdtar 2.8.3 / libarchive 2.8.3:
         // * Leading '/'s are trimmed. For example, `///test` is treated as
         //   `test`.
@@ -615,6 +621,7 @@ impl<'a> EntryFields<'a> {
             || kind.is_pax_local_extensions()
             || kind.is_gnu_longname()
             || kind.is_gnu_longlink()
+            || kind.is_gnu_label()
         {
             return Ok(Unpacked::__Nonexhaustive);
         };
@@ -958,6 +965,9 @@ impl<'a> EntryFields<'a> {
 
 impl<'a> Read for EntryFields<'a> {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        if into.is_empty() {
+            return Ok(0);
+        }
         loop {
             match self.data.get_mut(0).map(|io| io.read(into)) {
                 Some(Ok(0)) => {

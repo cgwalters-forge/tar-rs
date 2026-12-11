@@ -200,7 +200,7 @@ impl Header {
 
     fn is_ustar(&self) -> bool {
         let ustar = unsafe { cast::<_, UstarHeader>(self) };
-        ustar.magic[..] == b"ustar\0"[..] && ustar.version[..] == b"00"[..]
+        ustar.magic[..] == b"ustar\0"[..]
     }
 
     fn is_gnu(&self) -> bool {
@@ -317,6 +317,11 @@ impl Header {
     ///
     /// May return an error if the field is corrupted.
     pub fn entry_size(&self) -> io::Result<u64> {
+        if self.entry_type().is_gnu_label()
+            && self.as_old().size.iter().all(|&b| b == 0 || b == b' ')
+        {
+            return Ok(0);
+        }
         num_field_wrapper_from(&self.as_old().size).map_err(|err| {
             io::Error::new(
                 err.kind(),

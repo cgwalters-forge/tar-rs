@@ -159,7 +159,7 @@ fn reading_files() {
 
     let mut b = entries.next().unwrap().unwrap();
     assert_eq!(&*b.header().path_bytes(), b"b");
-    s.truncate(0);
+    s.clear();
     b.read_to_string(&mut s).unwrap();
     assert_eq!(s, "b\nb\nb\nb\nb\nb\nb\nb\nb\nb\nb\n");
 
@@ -279,13 +279,13 @@ fn reading_entries_common<R: Read>(mut entries: Entries<R>) {
     let mut s = String::new();
     a.read_to_string(&mut s).unwrap();
     assert_eq!(s, "a\na\na\na\na\na\na\na\na\na\na\n");
-    s.truncate(0);
+    s.clear();
     a.read_to_string(&mut s).unwrap();
     assert_eq!(s, "");
 
     let mut b = entries.next().unwrap().unwrap();
     assert_eq!(&*b.header().path_bytes(), b"b");
-    s.truncate(0);
+    s.clear();
     b.read_to_string(&mut s).unwrap();
     assert_eq!(s, "b\nb\nb\nb\nb\nb\nb\nb\nb\nb\nb\n");
     assert!(entries.next().is_none());
@@ -1132,6 +1132,157 @@ fn pax_simple_write() {
     assert!(entries.next().is_none());
 }
 
+fn pax_symlink_archive(records: &[(&str, &[u8])], ustar_link: &str) -> Vec<u8> {
+    let mut ar = Builder::new(Vec::new());
+    ar.append_pax_extensions(records.iter().copied()).unwrap();
+
+    let mut header = Header::new_ustar();
+    header.set_size(0);
+    header.set_entry_type(EntryType::Symlink);
+    header.set_link_name(ustar_link).unwrap();
+    ar.append_data(&mut header, "link", io::empty()).unwrap();
+    ar.into_inner().unwrap()
+}
+
+type PaxRecord = (Vec<u8>, Vec<u8>);
+
+fn collect_pax(body: &[u8]) -> (Vec<PaxRecord>, bool) {
+    let mut iter = tar::PaxExtensions::new(body);
+    let mut records = Vec::new();
+    let mut errored = false;
+    for record in &mut iter {
+        match record {
+            Ok(r) => records.push((r.key_bytes().to_vec(), r.value_bytes().to_vec())),
+            Err(_) => {
+                errored = true;
+                break;
+            }
+        }
+    }
+    if errored {
+        assert!(
+            iter.next().is_none(),
+            "iteration must stop once the framing is lost"
+        );
+    }
+    (records, errored)
+}
+
+/// A record is `"%d %s=%s\n"`, where the decimal counts the whole record.
+#[test]
+fn pax_records_are_framed_by_length() {
+    type Expected = &'static [(&'static [u8], &'static [u8])];
+    // (body, expected records, expected trailing error)
+    let cases: &[(&[u8], Expected, bool)] = &[
+        (b"16 linkpath=a\nb\n", &[(b"linkpath", b"a\nb")], false),
+        // A binary `security.capability` value holding 0x0a, as in #428.
+        (
+            b"57 SCHILY.xattr.security.capability=\x01\x00\x00\x02\x02\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\n",
+            &[(
+                b"SCHILY.xattr.security.capability",
+                b"\x01\x00\x00\x02\x02\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            )],
+            false,
+        ),
+        (
+            b"49 SCHILY.xattr.user.a=AAA\n22 linkpath=/etc/evil\n",
+            &[(b"SCHILY.xattr.user.a", b"AAA\n22 linkpath=/etc/evil")],
+            false,
+        ),
+        (
+            b"12 path=one\n12 path=two\n",
+            &[(b"path", b"one"), (b"path", b"two")],
+            false,
+        ),
+        (b"013 path=one\n", &[(b"path", b"one")], false),
+        (b"", &[], false),
+        // An empty line is a framing error, not the end of the body.
+        (b"12 path=one\n\n12 path=two\n", &[(b"path", b"one")], true),
+        (b"\n12 path=one\n", &[], true),
+        (b"12path=one\n", &[], true),
+        (b"xx path=one\n", &[], true),
+        (b"\xff\xff path=one\n", &[], true),
+        (b" 12 path=one\n", &[], true),
+        (b"+13 path=one\n", &[], true),
+        (b"99 SCHILY.xattr.user.key=value\n", &[], true),
+        (b"99999999999999999999999999 path=x\n", &[], true),
+        (b"5 path=one\n", &[], true),
+        (b"12 path=one", &[], true),
+        (b"11 path=one", &[], true),
+        (b"10 pathon\n", &[], true),
+    ];
+
+    for (body, expected, expect_err) in cases {
+        let (records, errored) = collect_pax(body);
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect();
+        assert_eq!(
+            (records, errored),
+            (expected, *expect_err),
+            "body {:?}",
+            String::from_utf8_lossy(body)
+        );
+    }
+}
+
+#[test]
+fn pax_linkpath_with_newline() {
+    let data = pax_symlink_archive(&[("linkpath", b"a\nb")], "fallback");
+
+    let mut ar = Archive::new(random_cursor_reader(&data[..]));
+    let entry = ar.entries().unwrap().next().unwrap().unwrap();
+    assert_eq!(entry.link_name_bytes().unwrap().as_ref(), b"a\nb");
+}
+
+#[test]
+fn pax_smuggled_linkpath_is_part_of_the_value() {
+    let data = pax_symlink_archive(
+        &[("SCHILY.xattr.user.a", b"AAA\n22 linkpath=/etc/evil")],
+        "harmless",
+    );
+
+    let mut ar = Archive::new(random_cursor_reader(&data[..]));
+    let entry = ar.entries().unwrap().next().unwrap().unwrap();
+    assert_eq!(entry.link_name_bytes().unwrap().as_ref(), b"harmless");
+}
+
+#[test]
+fn pax_invalid_keys_rejected() {
+    let mut ar = Builder::new(Vec::new());
+
+    // Key containing '=' should be rejected
+    assert!(ar
+        .append_pax_extensions([("invalid=key", b"value".as_slice())])
+        .is_err());
+
+    // Key equal to '=' should be rejected
+    assert!(ar
+        .append_pax_extensions([("=", b"value".as_slice())])
+        .is_err());
+
+    // Empty key should be rejected
+    assert!(ar
+        .append_pax_extensions([("", b"value".as_slice())])
+        .is_err());
+
+    // Key with newline should be rejected
+    assert!(ar
+        .append_pax_extensions([("key\nname", b"value".as_slice())])
+        .is_err());
+
+    // Key with NUL should be rejected
+    assert!(ar
+        .append_pax_extensions([("key\0name", b"value".as_slice())])
+        .is_err());
+
+    // Valid keys should still succeed
+    assert!(ar
+        .append_pax_extensions([("valid_key", b"value".as_slice())])
+        .is_ok());
+}
+
 #[test]
 fn pax_path() {
     let mut ar = Archive::new(random_cursor_reader(tar!("pax2.tar")));
@@ -1225,6 +1376,136 @@ fn long_linkname_gnu() {
         assert_eq!(e.header().entry_type(), t);
         assert_eq!(e.path().unwrap().to_str().unwrap(), path);
         assert_eq!(e.link_name().unwrap().unwrap().to_str().unwrap(), target);
+    }
+}
+
+/// The name GNU tar gives a long name or long link entry.
+const GNU_LONG_LINK_NAME: &[u8] = b"././@LongLink";
+
+/// An archive holding `file.txt` (a symlink to `target` if there is a GNU
+/// long link) after the given metadata entries, each with the given length of
+/// contents: GNU long names (`nnn...`), GNU long links (`kkk...`) or pax
+/// extensions (one `comment` record).
+fn build_metadata_archive(metadata: &[(EntryType, usize)]) -> Vec<u8> {
+    const B: usize = 512;
+    let mut ar = Vec::new();
+    for &(kind, len) in metadata {
+        let (mut header, contents) = if kind == EntryType::XHeader {
+            let mut header = Header::new_ustar();
+            header.set_path("PaxHeaders/file.txt").unwrap();
+            // One `<len> comment=ccc...\n` record, `len` bytes in all.
+            let overhead = format!("{len} comment=\n").len();
+            let record = format!("{len} comment={}\n", "c".repeat(len - overhead));
+            (header, record.into_bytes())
+        } else {
+            let mut header = Header::new_gnu();
+            header.as_gnu_mut().unwrap().name[..GNU_LONG_LINK_NAME.len()]
+                .copy_from_slice(GNU_LONG_LINK_NAME);
+            let byte = if kind == EntryType::GNULongLink {
+                b'k'
+            } else {
+                b'n'
+            };
+            (header, vec![byte; len])
+        };
+        assert_eq!(contents.len(), len);
+        header.set_size(len as u64);
+        header.set_entry_type(kind);
+        header.set_cksum();
+        ar.extend_from_slice(header.as_bytes());
+        ar.extend_from_slice(&contents);
+        ar.resize(ar.len().next_multiple_of(B), 0);
+    }
+
+    let mut member = Header::new_gnu();
+    member.set_path("file.txt").unwrap();
+    member.set_size(0);
+    if metadata
+        .iter()
+        .any(|&(kind, _)| kind == EntryType::GNULongLink)
+    {
+        member.set_entry_type(EntryType::Symlink);
+        member.set_link_name("target").unwrap();
+    } else {
+        member.set_entry_type(EntryType::Regular);
+    }
+    member.set_cksum();
+    ar.extend_from_slice(member.as_bytes());
+    ar.extend(std::iter::repeat(0u8).take(B * 2));
+    ar
+}
+
+/// Iterating reads GNU long name, GNU long link and pax extensions entries
+/// into memory. `set_max_metadata_size` bounds them for one entry combined,
+/// and the check comes before the entry that exceeds it is read.
+#[test]
+fn max_metadata_size() {
+    use EntryType::{GNULongLink as K, GNULongName as L, XHeader as X};
+    // The metadata entries before file.txt, the limit, and then file.txt's
+    // path and link name lengths, or the metadata size the error reports.
+    type Case = (
+        &'static [(EntryType, usize)],
+        Option<u64>,
+        Result<(usize, usize), u64>,
+    );
+    let file = "file.txt".len();
+    let cases: &[Case] = &[
+        (&[(L, 2000)], None, Ok((2000, 0))),
+        (&[(L, 2000)], Some(2000), Ok((2000, 0))),
+        (&[(L, 2000)], Some(1999), Err(2000)),
+        (&[(K, 2000)], Some(2000), Ok((file, 2000))),
+        (&[(K, 2000)], Some(1999), Err(2000)),
+        (&[(X, 2000)], Some(2000), Ok((file, 0))),
+        (&[(X, 2000)], Some(1999), Err(2000)),
+        // The limit is for all of one entry's metadata together.
+        (&[(X, 1000), (L, 1000)], Some(2000), Ok((1000, 0))),
+        (&[(X, 1000), (L, 1000)], Some(1999), Err(2000)),
+    ];
+    for &(metadata, max, expected) in cases {
+        let context = format!("{metadata:?} with limit {max:?}");
+        let data = build_metadata_archive(metadata);
+        let mut ar = Archive::new(random_cursor_reader(&data[..]));
+        if let Some(max) = max {
+            ar.set_max_metadata_size(max);
+        }
+        let entries: io::Result<Vec<(usize, usize)>> = ar
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let e = e?;
+                let link = e.link_name_bytes().map_or(0, |l| l.len());
+                Ok((e.path_bytes().len(), link))
+            })
+            .collect();
+        match expected {
+            Ok(expected) => assert_eq!(entries.expect(&context), [expected], "{context}"),
+            Err(size) => {
+                let err = entries.expect_err(&context).to_string();
+                let message = format!(
+                    "metadata exceeds limit: {size} bytes > {} bytes",
+                    max.unwrap()
+                );
+                assert_eq!(err, message, "{context}");
+            }
+        }
+    }
+
+    // A long name that claims a terabyte, with nothing behind it, fails on
+    // the limit rather than on the missing data: none of it was read.
+    let mut header = Header::new_gnu();
+    header.as_gnu_mut().unwrap().name[..GNU_LONG_LINK_NAME.len()]
+        .copy_from_slice(GNU_LONG_LINK_NAME);
+    header.set_size(1 << 40);
+    header.set_entry_type(EntryType::GNULongName);
+    header.set_cksum();
+    let mut ar = Archive::new(Cursor::new(header.as_bytes().to_vec()));
+    ar.set_max_metadata_size(1 << 20);
+    match ar.entries().unwrap().next() {
+        Some(Err(err)) => assert_eq!(
+            err.to_string(),
+            "metadata exceeds limit: 1099511627776 bytes > 1048576 bytes"
+        ),
+        _ => panic!("expected the limit to fail the iteration"),
     }
 }
 
@@ -1378,7 +1659,7 @@ fn extract_sparse() {
     assert_eq!(&s[..5], "test\n");
     assert!(s[5..].chars().all(|x| x == '\u{0}'));
 
-    s.truncate(0);
+    s.clear();
     File::open(td.path().join("sparse_end.txt"))
         .unwrap()
         .read_to_string(&mut s)
@@ -1386,7 +1667,7 @@ fn extract_sparse() {
     assert!(s[..s.len() - 9].chars().all(|x| x == '\u{0}'));
     assert_eq!(&s[s.len() - 9..], "test_end\n");
 
-    s.truncate(0);
+    s.clear();
     File::open(td.path().join("sparse_ext.txt"))
         .unwrap()
         .read_to_string(&mut s)
@@ -1404,7 +1685,7 @@ fn extract_sparse() {
     assert!(s[0x9000 + 5..0xb000].chars().all(|x| x == '\u{0}'));
     assert_eq!(&s[0xb000..0xb000 + 5], "text\n");
 
-    s.truncate(0);
+    s.clear();
     File::open(td.path().join("sparse.txt"))
         .unwrap()
         .read_to_string(&mut s)
@@ -1950,13 +2231,32 @@ fn append_data_error_does_not_corrupt_subsequent_entries() {
     assert_eq!(entries[0].path().unwrap().to_str().unwrap(), "clean.txt");
 }
 
+#[test]
+fn append_data_rejects_dot_dot_past_100_byte_mark() {
+    // A ".." that only appears after the 100-byte header name field must be
+    // rejected just like a short path containing "..".
+    let paths = ["c".repeat(100) + "/../../evil", "c".repeat(97) + "/../evil"];
+    for path in &paths {
+        for mut header in [Header::new_gnu(), Header::new_ustar()] {
+            let mut ar = Builder::new(Vec::new());
+            header.set_size(4);
+            assert!(ar.append_data(&mut header, path, &b"test"[..]).is_err());
+            let data = ar.into_inner().unwrap();
+            assert_eq!(Archive::new(&data[..]).entries().unwrap().count(), 0);
+        }
+    }
+}
+
 /// Build the PAX size smuggling archive described in the original report.
 ///
 /// A PAX extended header declares `size=2048` for a regular file whose
 /// actual header size field is 8. A symlink entry is hidden inside the
 /// inflated region. A correct parser honours the PAX size and skips over
 /// the symlink; a buggy one reads only the header size and exposes it.
-fn build_pax_smuggle_archive() -> Vec<u8> {
+///
+/// `pax_rec` is the body of the PAX header and must end up declaring
+/// `size=2048`.
+fn build_pax_smuggle_archive(pax_rec: &[u8]) -> Vec<u8> {
     const B: usize = 512;
     const INFLATED: usize = 2048;
     let end_of_archive = || std::iter::repeat(0u8).take(B * 2);
@@ -1964,14 +2264,13 @@ fn build_pax_smuggle_archive() -> Vec<u8> {
     let mut ar: Vec<u8> = Vec::new();
 
     // PAX extended header declaring size=2048 for the next entry.
-    let pax_rec = format!("13 size={INFLATED}\n");
     let mut pax_hdr = Header::new_ustar();
     pax_hdr.set_path("./PaxHeaders/regular").unwrap();
-    pax_hdr.set_size(pax_rec.as_bytes().len() as u64);
+    pax_hdr.set_size(pax_rec.len() as u64);
     pax_hdr.set_entry_type(EntryType::XHeader);
     pax_hdr.set_cksum();
     ar.extend_from_slice(pax_hdr.as_bytes());
-    ar.extend_from_slice(pax_rec.as_bytes());
+    ar.extend_from_slice(pax_rec);
     ar.resize(ar.len().next_multiple_of(B), 0);
 
     // Regular file whose header says size=8, but PAX says 2048.
@@ -2017,7 +2316,7 @@ fn build_pax_smuggle_archive() -> Vec<u8> {
 /// symlink — matching the behavior of compliant parsers.
 #[test]
 fn pax_size_smuggled_symlink() {
-    let data = build_pax_smuggle_archive();
+    let data = build_pax_smuggle_archive(b"13 size=2048\n");
 
     let mut archive = Archive::new(random_cursor_reader(&data[..]));
     let entries: Vec<_> = archive
@@ -2043,13 +2342,40 @@ fn pax_size_smuggled_symlink() {
     );
 }
 
+/// A later PAX record overrides an earlier one with the same keyword. GNU tar,
+/// libarchive and Go all keep the last value, so keeping the first `size`
+/// would frame the archive differently and expose the hidden symlink.
+#[test]
+fn pax_duplicate_records_last_wins() {
+    let data = build_pax_smuggle_archive(
+        b"10 size=8\n13 size=2048\n\
+          14 path=first\n15 path=second\n\
+          18 linkpath=first\n19 linkpath=second\n",
+    );
+
+    let mut archive = Archive::new(random_cursor_reader(&data[..]));
+    let entries: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let path = e.path().unwrap().to_path_buf();
+            let link = e.link_name().unwrap().map(|l| l.to_path_buf());
+            (path, link, e.size())
+        })
+        .collect();
+
+    let expected = vec![(PathBuf::from("second"), Some(PathBuf::from("second")), 2048)];
+    assert_eq!(entries, expected);
+}
+
 /// Cross-validate that `tar` and `astral-tokio-tar` parse the PAX size
 /// smuggling archive identically, guarding against parsing differentials.
 #[tokio::test]
 async fn pax_size_smuggle_matches_astral_tokio_tar() {
     use tokio_stream::StreamExt;
 
-    let data = build_pax_smuggle_archive();
+    let data = build_pax_smuggle_archive(b"13 size=2048\n");
 
     // Parse with sync tar.
     let sync_entries: Vec<_> = {
@@ -2272,4 +2598,173 @@ fn signed_checksum_accepted() {
         let res = a.entries().unwrap().next().unwrap();
         assert_eq!(res.is_ok(), ok, "cksum {cksum}");
     }
+}
+
+#[test]
+fn append_link_defaults_size_and_type() {
+    let mut ar = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    ar.append_link(&mut header, "my/link", "target/path")
+        .unwrap();
+    let data = ar.into_inner().unwrap();
+
+    let mut archive = Archive::new(data.as_slice());
+    let mut entries = archive.entries().unwrap();
+    let entry = entries.next().unwrap().unwrap();
+    assert_eq!(entry.header().size().unwrap(), 0);
+    assert!(entry.header().entry_type().is_symlink());
+    assert_eq!(
+        entry.link_name().unwrap().unwrap().to_str(),
+        Some("target/path")
+    );
+}
+
+/// A member described by both a PAX `path`/`linkpath` and a GNU long
+/// name/link is ambiguous: libarchive and Python's tarfile apply whichever
+/// extension came last, so with the PAX header first they extract a
+/// different name than tar-rs used to. Reject it, as astral-tokio-tar does.
+#[tokio::test]
+async fn pax_and_gnu_long_name_are_ambiguous() {
+    use tokio_stream::StreamExt;
+
+    // (PAX key, GNU extension type, whether the PAX header comes first)
+    let cases = [
+        ("path", EntryType::GNULongName, true),
+        ("path", EntryType::GNULongName, false),
+        ("linkpath", EntryType::GNULongLink, true),
+        ("linkpath", EntryType::GNULongLink, false),
+    ];
+    for (key, gnu_type, pax_first) in cases {
+        let mut ar = Builder::new(Vec::new());
+        let pax = [(key, &b"paxname"[..])];
+        if pax_first {
+            ar.append_pax_extensions(pax).unwrap();
+        }
+        let gnu_name = b"gnuname\0";
+        let mut header = Header::new_gnu();
+        header.set_path("././@LongLink").unwrap();
+        header.set_entry_type(gnu_type);
+        header.set_size(gnu_name.len() as u64);
+        header.set_cksum();
+        ar.append(&header, &gnu_name[..]).unwrap();
+        if !pax_first {
+            ar.append_pax_extensions(pax).unwrap();
+        }
+        let mut header = Header::new_gnu();
+        header.set_path("hdrname").unwrap();
+        header.set_link_name("hdrlink").unwrap();
+        header.set_entry_type(EntryType::Symlink);
+        header.set_size(0);
+        header.set_cksum();
+        ar.append(&header, io::empty()).unwrap();
+        let data = ar.into_inner().unwrap();
+
+        let case = format!("{key} with {gnu_type:?}, pax first: {pax_first}");
+        let err = Archive::new(random_cursor_reader(&data[..]))
+            .entries()
+            .unwrap()
+            .next()
+            .unwrap()
+            .err()
+            .unwrap_or_else(|| panic!("tar-rs accepted {case}"));
+        assert!(err.to_string().contains("ambiguous"), "{case}: {err}");
+
+        let mut ar = tokio_tar::Archive::new(&data[..]);
+        let mut entries = ar.entries().unwrap();
+        let err = entries
+            .next()
+            .await
+            .unwrap()
+            .err()
+            .unwrap_or_else(|| panic!("astral-tokio-tar accepted {case}"));
+        assert!(err.to_string().contains("ambiguous"), "{case}: {err}");
+    }
+}
+
+#[test]
+fn gnu_volume_label() {
+    assert_eq!(EntryType::new(b'V'), EntryType::gnu_label());
+    assert!(EntryType::new(b'V').is_gnu_label());
+    assert_eq!(EntryType::gnu_label().as_byte(), b'V');
+
+    let mut ar = Builder::new(Vec::new());
+
+    // Construct a GNU volume label header with empty size field
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::gnu_label());
+    header.set_path("MY_TAR_LABEL").unwrap();
+    // Do not set size, leaving it as 0 bytes / empty
+    header.set_cksum();
+    ar.append(&header, &mut io::empty()).unwrap();
+
+    let data = b"hello world";
+    let mut f_header = Header::new_gnu();
+    f_header.set_path("a.txt").unwrap();
+    f_header.set_size(data.len() as u64);
+    f_header.set_cksum();
+    ar.append(&f_header, &data[..]).unwrap();
+
+    ar.finish().unwrap();
+
+    let bytes = ar.into_inner().unwrap();
+    let mut ar = Archive::new(&bytes[..]);
+    let mut entries = ar.entries().unwrap();
+
+    let entry1 = entries.next().unwrap().unwrap();
+    assert!(entry1.header().entry_type().is_gnu_label());
+    assert_eq!(entry1.header().entry_size().unwrap(), 0);
+    assert_eq!(entry1.header().size().unwrap(), 0);
+    assert_eq!(entry1.path().unwrap().to_str().unwrap(), "MY_TAR_LABEL");
+
+    let mut entry2 = entries.next().unwrap().unwrap();
+    assert!(entry2.header().entry_type().is_file());
+    assert_eq!(entry2.path().unwrap().to_str().unwrap(), "a.txt");
+    let mut content = Vec::new();
+    entry2.read_to_end(&mut content).unwrap();
+    assert_eq!(content, b"hello world");
+
+    assert!(entries.next().is_none());
+
+    // Test unpacking ignores the volume label
+    let td = TempBuilder::new().prefix("tar-rs").tempdir().unwrap();
+    let mut ar = Archive::new(&bytes[..]);
+    ar.unpack(td.path()).unwrap();
+    assert!(!td.path().join("MY_TAR_LABEL").exists());
+    assert!(td.path().join("a.txt").exists());
+}
+
+#[test]
+fn gnu_volume_label_with_slashes_does_not_create_dirs() {
+    let mut ar = Builder::new(Vec::new());
+
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::gnu_label());
+    header.set_path("backup/2026/volume").unwrap();
+    header.set_cksum();
+    ar.append(&header, &mut io::empty()).unwrap();
+
+    let data = b"hello";
+    let mut f_header = Header::new_gnu();
+    f_header.set_path("ok.txt").unwrap();
+    f_header.set_size(data.len() as u64);
+    f_header.set_cksum();
+    ar.append(&f_header, &data[..]).unwrap();
+
+    ar.finish().unwrap();
+    let bytes = ar.into_inner().unwrap();
+
+    // Unpacking must not create parent directories for the volume label
+    let td = TempBuilder::new().prefix("tar-rs").tempdir().unwrap();
+    let mut ar = Archive::new(&bytes[..]);
+    ar.unpack(td.path()).unwrap();
+    assert!(!td.path().join("backup").exists());
+    assert!(td.path().join("ok.txt").exists());
+
+    // Unpacking must also succeed when a regular file collides with a label path component
+    let td2 = TempBuilder::new().prefix("tar-rs").tempdir().unwrap();
+    std::fs::write(td2.path().join("backup"), b"existing file").unwrap();
+    let mut ar = Archive::new(&bytes[..]);
+    ar.unpack(td2.path()).unwrap();
+    assert!(td2.path().join("backup").is_file());
+    assert!(td2.path().join("ok.txt").exists());
 }
